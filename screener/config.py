@@ -70,6 +70,12 @@ DEFAULT_P1_CONFIG: dict[str, Any] = {
         # A failed breakout is a short-lived event, not a level that can remain
         # valid after the market has accepted price above resistance.
         "failed_breakout_max_age_bars": 3,
+        # Guardrail against micro-stops where round-trip fees dominate R and
+        # 1H OHLC intrabar ambiguity spikes. 0.50% caps 10 bps RT taker fees
+        # at 0.20R. Set to 0.0 to disable.
+        "min_stop_distance_pct": 0.50,
+        # Optional explicit fee-drag cap in R (0.0 disables; relies on min_stop_distance_pct).
+        "max_round_trip_fee_r": 0.0,
     },
     "scanner": {
         # Five-minute diagnostics are telemetry only; P1 multi-snapshot rules
@@ -81,6 +87,12 @@ DEFAULT_P1_CONFIG: dict[str, Any] = {
         "market_context_oi_limit": 500,
         "market_context_funding_limit": 200,
         "market_context_kline_limit": 300,
+        # Lightweight hourly closed-candle archive for all Coinalyze universe
+        # symbols to enable honest future counterfactual replay.
+        "record_universe_candles_1h": True,
+        "universe_candles_retention_days": 90,
+        # Best-effort 5m fetch when a 1H bar hits both target and stop/BE.
+        "resolve_ambiguous_with_5m": True,
     },
 }
 

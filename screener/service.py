@@ -666,6 +666,63 @@ def _resolve_shadow_fee_inputs(
     return entry_bps, exit_bps, entry_type, exit_type
 
 
+def _resolve_ambiguous_bar_with_5m(
+    binance_client: BinanceClient | None,
+    symbol: str,
+    candle: Candle,
+    direction: str,
+    *,
+    target: float,
+    stop: float,
+    be_level: float | None = None,
+) -> tuple[str, int]:
+    """Best-effort 5m intrabar ordering probe for one ambiguous 1H bar."""
+    if binance_client is None or not symbol:
+        return "NOT_REQUESTED", 0
+    try:
+        bars_5m = binance_client.fetch_candles(
+            symbol, "5m", limit=24,
+            start_time_ms=candle.open_time_ms,
+            end_time_ms=candle.close_time_ms,
+        )
+    except BinanceScanAbortError:
+        raise
+    except Exception:
+        return "UNAVAILABLE", 0
+    scoped = [
+        bar for bar in bars_5m
+        if candle.open_time_ms <= bar.open_time_ms and bar.close_time_ms <= candle.close_time_ms
+    ]
+    if not scoped:
+        return "UNAVAILABLE", 0
+    is_long = direction == "LONG"
+    tp1_hit = False
+    for bar in sorted(scoped, key=lambda item: item.open_time_ms):
+        hit_target = bar.high >= target if is_long else bar.low <= target
+        hit_stop = bar.low <= stop if is_long else bar.high >= stop
+        if be_level is None:
+            if hit_target and hit_stop:
+                return "STILL_AMBIGUOUS", len(scoped)
+            if hit_target:
+                return "TARGET_FIRST", len(scoped)
+            if hit_stop:
+                return "STOP_FIRST", len(scoped)
+        else:
+            hit_be = bar.low <= be_level if is_long else bar.high >= be_level
+            if not tp1_hit:
+                if hit_stop and hit_target:
+                    return "STILL_AMBIGUOUS", len(scoped)
+                if hit_stop:
+                    return "STOP_FIRST", len(scoped)
+                if hit_target and hit_be:
+                    return "STILL_AMBIGUOUS_TP_BE", len(scoped)
+                if hit_target:
+                    tp1_hit = True
+            elif hit_be:
+                return "BE_AFTER_TP", len(scoped)
+    return ("TP_NO_BE_RETRACE" if (be_level is not None and tp1_hit) else "UNRESOLVED"), len(scoped)
+
+
 def _record_shadow_exit_outcomes(
     store: Store,
     *,
@@ -681,8 +738,10 @@ def _record_shadow_exit_outcomes(
     entry_execution_type: str,
     exit_execution_type: str,
     notional_usd: float,
+    binance_client: BinanceClient | None = None,
+    resolve_ambiguous_with_5m: bool = False,
 ) -> int:
-    """Append conservative 1H-only shadow exits for the three existing models.
+    """Append conservative 1H-only shadow exits for WICK and CLOSE stop models.
 
     Same-candle TP/SL conflicts remain AMBIGUOUS. All execution types and the
     fixed notional are assumptions; funding and slippage remain separate.
@@ -694,15 +753,18 @@ def _record_shadow_exit_outcomes(
         exit_execution_type=exit_execution_type,
     )
     is_long = direction == "LONG"
-    stop_hit = candle.low <= invalidation if is_long else candle.high >= invalidation
+    wick_stop_hit = candle.low <= invalidation if is_long else candle.high >= invalidation
+    close_stop_hit = candle.close < invalidation if is_long else candle.close > invalidation
+    rt_fee_r = ((entry_bps + exit_bps) / 10_000.0) / (risk_abs / entry)
     event_at = datetime.fromtimestamp(candle.close_time_ms / 1000.0, tz=timezone.utc).isoformat()
+    symbol = str(active.get("pair") or "").upper()
     common = {
         "signal_id": signal_id,
         "outcome_event": "SHADOW_EXIT_PROGRESS",
         "evaluation_horizon": "LIVE",
         "as_of_1h_open_time_ms": candle.open_time_ms,
         "event_at": event_at,
-        "symbol": str(active.get("pair") or "").upper(),
+        "symbol": symbol,
         "scenario": active.get("scenario_code"),
         "contract_type": str(active.get("contract_type") or "").upper(),
         "direction": direction,
@@ -712,6 +774,7 @@ def _record_shadow_exit_outcomes(
         "risk_pct": risk_abs / entry * 100.0,
         "candle_high": candle.high,
         "candle_low": candle.low,
+        "candle_close": candle.close,
         "data_quality": {
             "path_resolution": "1H_OHLC",
             "intrabar_order": "UNKNOWN_WHEN_LEVELS_SHARE_BAR",
@@ -734,6 +797,34 @@ def _record_shadow_exit_outcomes(
             entry_execution_type=entry_type, exit_execution_type=exit_type,
         )
 
+    probe_cache: dict[tuple[float, float, float | None], dict[str, Any]] = {}
+    probe_aborted = False
+
+    def probe_5m(target_price: float, stop_price: float, be_price: float | None = None) -> dict[str, Any]:
+        nonlocal probe_aborted
+        if not resolve_ambiguous_with_5m or binance_client is None or probe_aborted:
+            return {}
+        cache_key = (target_price, stop_price, be_price)
+        if cache_key in probe_cache:
+            return dict(probe_cache[cache_key])
+        try:
+            resolution, count = _resolve_ambiguous_bar_with_5m(
+                binance_client, symbol, candle, direction,
+                target=target_price, stop=stop_price, be_level=be_price,
+            )
+        except BinanceScanAbortError as exc:
+            probe_aborted = True
+            if exc.retry_after_seconds is not None and exc.retry_after_seconds > 0:
+                try:
+                    store.record_binance_cooldown(exc.retry_after_seconds)
+                except Exception:
+                    log.exception("Could not persist Binance cooldown during 5m disambiguation")
+            log.warning("Optional 5m intrabar disambiguation stopped after Binance guard: %s", exc)
+            resolution, count = "BINANCE_ABORT", 0
+        payload = {"intrabar_5m_resolution": resolution, "intrabar_5m_bar_count": count}
+        probe_cache[cache_key] = payload
+        return dict(payload)
+
     written = 0
     for model, target_r in (
         ("FIXED_TP_1_5R_STOP_1R_V1", 1.5),
@@ -746,24 +837,72 @@ def _record_shadow_exit_outcomes(
             continue
         target = entry + target_r * risk_abs if is_long else entry - target_r * risk_abs
         target_hit = candle.high >= target if is_long else candle.low <= target
-        if target_hit and stop_hit:
+        extra: dict[str, Any] = {}
+        if target_hit and wick_stop_hit:
             status, terminal, exit_legs = "AMBIGUOUS_SAME_1H_BAR", True, None
+            extra.update(probe_5m(target, invalidation))
         elif target_hit:
             status, terminal, exit_legs = "TARGET_HIT", True, [(1.0, target)]
-        elif stop_hit:
+        elif wick_stop_hit:
             status, terminal, exit_legs = "STOP_HIT", True, [(1.0, invalidation)]
         else:
             status, terminal, exit_legs = "OPEN", False, []
         costs = accounting(exit_legs)
         record = {
             **common,
+            "data_quality": {
+                **common["data_quality"],
+                "stop_trigger_mode": "WICK_TOUCH",
+                "stop_fill_price_basis": "INVALIDATION_LEVEL",
+            },
             "exit_model_version": model,
             "target_r": target_r,
             "target_price": target,
             "stop_price": invalidation,
             "exit_status": status,
             "terminal": terminal,
-            "same_bar_target_stop_conflict": bool(target_hit and stop_hit),
+            "same_bar_target_stop_conflict": bool(target_hit and wick_stop_hit),
+            **extra,
+            **costs,
+        }
+        written += int(store.record_signal_outcome(record))
+
+    # Parallel CLOSE-stop models matching the alert's stated 1H-close invalidation rule.
+    # A close-breach stop fills at the bar's close price (capturing overshoot > 1R).
+    for model, target_r in (
+        ("FIXED_TP_1_5R_CLOSE_STOP_1R_V1", 1.5),
+        ("FIXED_TP_2R_CLOSE_STOP_1R_V1", 2.0),
+    ):
+        previous = store.latest_signal_outcome(
+            signal_id, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version=model,
+        )
+        if previous and bool(previous.get("terminal")):
+            continue
+        target = entry + target_r * risk_abs if is_long else entry - target_r * risk_abs
+        target_hit = candle.high >= target if is_long else candle.low <= target
+        if target_hit and close_stop_hit:
+            status, terminal, exit_legs = "AMBIGUOUS_SAME_1H_BAR", True, None
+        elif target_hit:
+            status, terminal, exit_legs = "TARGET_HIT", True, [(1.0, target)]
+        elif close_stop_hit:
+            status, terminal, exit_legs = "STOP_HIT", True, [(1.0, candle.close)]
+        else:
+            status, terminal, exit_legs = "OPEN", False, []
+        costs = accounting(exit_legs)
+        record = {
+            **common,
+            "data_quality": {
+                **common["data_quality"],
+                "stop_trigger_mode": "CLOSE_BREACH",
+                "stop_fill_price_basis": "1H_CLOSE",
+            },
+            "exit_model_version": model,
+            "target_r": target_r,
+            "target_price": target,
+            "stop_price": invalidation,
+            "exit_status": status,
+            "terminal": terminal,
+            "same_bar_target_stop_conflict": bool(target_hit and close_stop_hit),
             **costs,
         }
         written += int(store.record_signal_outcome(record))
@@ -778,6 +917,7 @@ def _record_shadow_exit_outcomes(
         target_hit = candle.high >= target if is_long else candle.low <= target
         be_hit = candle.low <= entry if is_long else candle.high >= entry
         prior_status = str((previous_partial or {}).get("exit_status") or "OPEN")
+        extra_partial: dict[str, Any] = {}
         if prior_status == "PARTIAL_TP1_5R_BE_ACTIVE":
             if be_hit:
                 status, terminal = "BREAKEVEN_STOP_HIT", True
@@ -785,22 +925,39 @@ def _record_shadow_exit_outcomes(
             else:
                 status, terminal = "PARTIAL_TP1_5R_BE_ACTIVE", False
                 exit_legs = [(0.5, target)]
-        elif stop_hit:
+                extra_partial["realized_leg_count"] = 1
+                extra_partial["remaining_fraction"] = 0.5
+                extra_partial["conservative_floor_net_r"] = 0.5 * target_r - rt_fee_r
+                extra_partial["accounting_note"] = "LEG1_REALIZED_LEG2_NO_FINAL_TP"
+        elif wick_stop_hit:
             if target_hit:
                 status, terminal, exit_legs = "AMBIGUOUS_INITIAL_STOP_AND_TARGET", True, None
+                extra_partial.update(probe_5m(target, invalidation))
             else:
                 status, terminal, exit_legs = "STOP_HIT", True, [(1.0, invalidation)]
         elif target_hit and be_hit:
             status, terminal, exit_legs = "AMBIGUOUS_TP_AND_BE_SAME_1H_BAR", True, None
+            extra_partial["conservative_floor_net_r"] = 0.5 * target_r - rt_fee_r
+            extra_partial["accounting_note"] = "TP1_REACHED_WORST_CASE_BE_EXIT_NOT_A_STOP_LOSS"
+            extra_partial.update(probe_5m(target, invalidation, be_price=entry))
         elif target_hit:
             status, terminal = "PARTIAL_TP1_5R_BE_ACTIVE", False
             exit_legs = [(0.5, target)]
+            extra_partial["realized_leg_count"] = 1
+            extra_partial["remaining_fraction"] = 0.5
+            extra_partial["conservative_floor_net_r"] = 0.5 * target_r - rt_fee_r
+            extra_partial["accounting_note"] = "LEG1_REALIZED_LEG2_NO_FINAL_TP"
         else:
             status, terminal, exit_legs = "OPEN", False, []
 
         costs = accounting(exit_legs)
         record = {
             **common,
+            "data_quality": {
+                **common["data_quality"],
+                "stop_trigger_mode": "WICK_TOUCH",
+                "stop_fill_price_basis": "INVALIDATION_LEVEL",
+            },
             "exit_model_version": partial_model,
             "target_r": target_r,
             "target_price": target,
@@ -810,6 +967,79 @@ def _record_shadow_exit_outcomes(
             "exit_status": status,
             "terminal": terminal,
             "same_bar_target_be_conflict": bool(target_hit and be_hit),
+            **extra_partial,
+            **costs,
+        }
+        written += int(store.record_signal_outcome(record))
+
+    # Complete partial-exit model with a terminal TP2 = 3.0R for the remaining 50% leg.
+    partial_v2_model = "PARTIAL_50_TP_1_5R_BE_TP_3R_V2"
+    previous_v2 = store.latest_signal_outcome(
+        signal_id, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version=partial_v2_model,
+    )
+    if not (previous_v2 and bool(previous_v2.get("terminal"))):
+        tp1_r, tp2_r = 1.5, 3.0
+        tp1 = entry + tp1_r * risk_abs if is_long else entry - tp1_r * risk_abs
+        tp2 = entry + tp2_r * risk_abs if is_long else entry - tp2_r * risk_abs
+        tp1_hit = candle.high >= tp1 if is_long else candle.low <= tp1
+        tp2_hit = candle.high >= tp2 if is_long else candle.low <= tp2
+        be_hit = candle.low <= entry if is_long else candle.high >= entry
+        prior_status = str((previous_v2 or {}).get("exit_status") or "OPEN")
+        extra_v2: dict[str, Any] = {}
+        if prior_status == "PARTIAL_TP1_5R_BE_ACTIVE":
+            if tp2_hit and be_hit:
+                status, terminal, exit_legs = "AMBIGUOUS_TP2_AND_BE_SAME_1H_BAR", True, None
+                extra_v2["conservative_floor_net_r"] = 0.5 * tp1_r - rt_fee_r
+                extra_v2.update(probe_5m(tp2, entry))
+            elif tp2_hit:
+                status, terminal = "TARGET_2_HIT", True
+                exit_legs = [(0.5, tp1), (0.5, tp2)]
+            elif be_hit:
+                status, terminal = "BREAKEVEN_STOP_HIT", True
+                exit_legs = [(0.5, tp1), (0.5, entry)]
+            else:
+                status, terminal = "PARTIAL_TP1_5R_BE_ACTIVE", False
+                exit_legs = [(0.5, tp1)]
+                extra_v2["conservative_floor_net_r"] = 0.5 * tp1_r - rt_fee_r
+        elif wick_stop_hit:
+            if tp1_hit:
+                status, terminal, exit_legs = "AMBIGUOUS_INITIAL_STOP_AND_TARGET", True, None
+                extra_v2.update(probe_5m(tp1, invalidation))
+            else:
+                status, terminal, exit_legs = "STOP_HIT", True, [(1.0, invalidation)]
+        elif tp1_hit and be_hit:
+            status, terminal, exit_legs = "AMBIGUOUS_TP_AND_BE_SAME_1H_BAR", True, None
+            extra_v2["conservative_floor_net_r"] = 0.5 * tp1_r - rt_fee_r
+            extra_v2.update(probe_5m(tp1, invalidation, be_price=entry))
+        elif tp2_hit:
+            status, terminal = "TARGET_2_HIT", True
+            exit_legs = [(0.5, tp1), (0.5, tp2)]
+        elif tp1_hit:
+            status, terminal = "PARTIAL_TP1_5R_BE_ACTIVE", False
+            exit_legs = [(0.5, tp1)]
+            extra_v2["conservative_floor_net_r"] = 0.5 * tp1_r - rt_fee_r
+        else:
+            status, terminal, exit_legs = "OPEN", False, []
+        costs = accounting(exit_legs)
+        record = {
+            **common,
+            "data_quality": {
+                **common["data_quality"],
+                "stop_trigger_mode": "WICK_TOUCH",
+                "stop_fill_price_basis": "INVALIDATION_LEVEL",
+            },
+            "exit_model_version": partial_v2_model,
+            "target_r": tp1_r,
+            "target_2_r": tp2_r,
+            "target_price": tp1,
+            "target_2_price": tp2,
+            "initial_stop_price": invalidation,
+            "break_even_stop_price": entry,
+            "partial_fraction": 0.5,
+            "exit_status": status,
+            "terminal": terminal,
+            "same_bar_target_be_conflict": bool(tp1_hit and be_hit),
+            **extra_v2,
             **costs,
         }
         written += int(store.record_signal_outcome(record))
@@ -821,6 +1051,9 @@ def _record_signal_progress(
     store: Store,
     active_states: list[dict[str, Any]],
     candles_by_symbol: dict[str, list[Candle]],
+    *,
+    binance_client: BinanceClient | None = None,
+    resolve_ambiguous_with_5m: bool = False,
 ) -> int:
     """Append cumulative signal and shadow-exit observations for each new closed 1H bar."""
     written = 0
@@ -901,7 +1134,7 @@ def _record_signal_progress(
         if not math.isfinite(active_notional) or active_notional <= 0:
             raise ValueError(f"Signal {signal_id} has an invalid frozen shadow notional")
 
-        for candle in new_candles:
+        for idx_bar, candle in enumerate(new_candles):
             if direction == "LONG":
                 current_mfe_pct = (candle.high / entry - 1.0) * 100.0
                 current_mae_pct = (candle.low / entry - 1.0) * 100.0
@@ -922,6 +1155,17 @@ def _record_signal_progress(
             mfe_r = (mfe_pct / 100.0) / risk_fraction if risk_fraction > 0 else None
             mae_r = (mae_pct / 100.0) / risk_fraction if risk_fraction > 0 else None
             event_at = datetime.fromtimestamp(candle.close_time_ms / 1000.0, tz=timezone.utc).isoformat()
+            first_bar_telemetry: dict[str, Any] = {}
+            if previous is None and idx_bar == 0 and candle.open > 0:
+                adverse_gap_bps = (
+                    (candle.open / entry - 1.0) * 10_000.0
+                    if direction == "LONG"
+                    else (1.0 - candle.open / entry) * 10_000.0
+                )
+                first_bar_telemetry = {
+                    "next_bar_open": candle.open,
+                    "entry_to_next_open_slippage_bps": adverse_gap_bps,
+                }
             record = {
                 "signal_id": signal_id,
                 "outcome_event": "SIGNAL_PROGRESS",
@@ -945,6 +1189,7 @@ def _record_signal_progress(
                 "first_touch_invalidation_bar_open_time_ms": first_touch,
                 "first_touch_invalidation_time_precision": "WITHIN_1H_BAR_UNKNOWN",
                 "first_1h_close_breach_at_ms": first_breach,
+                **first_bar_telemetry,
                 "data_quality": {
                     "path_resolution": "1H_OHLC",
                     "intrabar_order": "UNKNOWN",
@@ -962,6 +1207,8 @@ def _record_signal_progress(
                 taker_fee_bps=active_taker_fee,
                 entry_execution_type=active_entry_type,
                 exit_execution_type=active_exit_type, notional_usd=active_notional,
+                binance_client=binance_client,
+                resolve_ambiguous_with_5m=resolve_ambiguous_with_5m,
             )
     return written
 
@@ -1223,6 +1470,45 @@ def _latest_opposite_candidate(candidates: list[tuple[ScenarioResult, EnrichedRo
     return max(candidates, key=lambda item: _confirmation_time(item[0]) or 0)
 
 
+def _stop_distance_ok(
+    result: ScenarioResult,
+    settings: Settings | None,
+) -> tuple[bool, float | None, float | None]:
+    """Guard against micro-stops where fees dominate R and 1H OHLC ambiguity spikes."""
+    technical = result.technical or {}
+    last = technical.get("last_closed_1h") or {}
+    close = last.get("close")
+    invalidation = scenario_invalidation(result.direction, result.scenario, technical)
+    level = invalidation.get("level")
+    if (
+        not isinstance(close, (int, float)) or isinstance(close, bool)
+        or not math.isfinite(float(close)) or float(close) <= 0
+        or not isinstance(level, (int, float)) or isinstance(level, bool)
+        or not math.isfinite(float(level)) or float(level) <= 0
+    ):
+        return False, None, None
+    risk_pct = abs(float(close) - float(level)) / float(close) * 100.0
+    fee_r: float | None = None
+    if settings is None:
+        return True, risk_pct, fee_r
+    entry_bps, exit_bps, _, _ = _resolve_shadow_fee_inputs(
+        maker_fee_bps=float(settings.maker_fee_bps),
+        taker_fee_bps=float(settings.taker_fee_bps),
+        entry_execution_type=str(settings.shadow_entry_execution_type),
+        exit_execution_type=str(settings.shadow_exit_execution_type),
+    )
+    if risk_pct > 0:
+        fee_r = ((entry_bps + exit_bps) / 10_000.0) / (risk_pct / 100.0)
+    structure_cfg = (getattr(settings, "p1", None) or {}).get("structure", {})
+    min_stop_pct = max(0.0, float(structure_cfg.get("min_stop_distance_pct", 0.0)))
+    max_fee_r = max(0.0, float(structure_cfg.get("max_round_trip_fee_r", 0.0)))
+    if min_stop_pct > 0 and risk_pct < min_stop_pct:
+        return False, risk_pct, fee_r
+    if max_fee_r > 0 and (fee_r is None or fee_r > max_fee_r):
+        return False, risk_pct, fee_r
+    return True, risk_pct, fee_r
+
+
 def _has_required_confirmation(result: ScenarioResult, row: EnrichedRow) -> bool:
     """Fail closed: P1 checks, a specific chart trigger and an invalidation level are mandatory."""
     if result.status not in {"CONFIRMED_SIGNAL", "CONFIRMED_SIGNAL_WITH_WARNING"}:
@@ -1282,9 +1568,12 @@ def _has_required_confirmation(result: ScenarioResult, row: EnrichedRow) -> bool
     return True
 
 
-def _signal_entry_metadata(result: ScenarioResult, settings: Settings) -> dict[str, Any]:
+def _signal_entry_metadata(
+    result: ScenarioResult, settings: Settings, *, fetched_at: datetime | None = None,
+) -> dict[str, Any]:
     """Persist the signal's entry reference and frozen shadow fee assumptions."""
-    last = (result.technical or {}).get("last_closed_1h") or {}
+    technical = result.technical or {}
+    last = technical.get("last_closed_1h") or {}
     close = last.get("close")
     close_time = last.get("close_time_ms")
     open_time = last.get("open_time_ms")
@@ -1303,6 +1592,59 @@ def _signal_entry_metadata(result: ScenarioResult, settings: Settings) -> dict[s
         "shadow_notional_usd": float(settings.shadow_notional_usd),
     })
     return metadata
+
+
+def _signal_open_telemetry(
+    result: ScenarioResult, settings: Settings, *, fetched_at: datetime | None = None,
+) -> dict[str, Any]:
+    """Compute non-breaking execution telemetry persisted only on SIGNAL_OPENED."""
+    technical = result.technical or {}
+    last = technical.get("last_closed_1h") or {}
+    close = last.get("close")
+    close_time = last.get("close_time_ms")
+    invalidation = scenario_invalidation(result.direction, result.scenario, technical)
+    level = invalidation.get("level")
+    entry_bps, exit_bps, _, _ = _resolve_shadow_fee_inputs(
+        maker_fee_bps=float(settings.maker_fee_bps),
+        taker_fee_bps=float(settings.taker_fee_bps),
+        entry_execution_type=str(settings.shadow_entry_execution_type),
+        exit_execution_type=str(settings.shadow_exit_execution_type),
+    )
+    rt_fee_bps = entry_bps + exit_bps
+    telemetry: dict[str, Any] = {
+        "round_trip_fee_bps_assumed": rt_fee_bps,
+    }
+    if (
+        isinstance(close, (int, float)) and math.isfinite(float(close)) and float(close) > 0
+        and isinstance(level, (int, float)) and math.isfinite(float(level)) and float(level) > 0
+    ):
+        risk_pct = abs(float(close) - float(level)) / float(close) * 100.0
+        telemetry["invalidation_distance_pct"] = risk_pct
+        if risk_pct > 0:
+            telemetry["round_trip_fee_r_assumed"] = (rt_fee_bps / 10_000.0) / (risk_pct / 100.0)
+    anchor = _confirmation_anchor(result)
+    if anchor is not None:
+        telemetry["trigger_anchor_ms"] = anchor
+        if isinstance(close_time, int):
+            code = _scenario_code(result.scenario)
+            if code in {"LONG B", "LONG D"}:
+                telemetry["trigger_to_entry_lag_bars"] = round((close_time - anchor) / 3_600_000.0)
+            else:
+                telemetry["trigger_to_entry_lag_bars"] = round((close_time - (anchor + 3_600_000 - 1)) / 3_600_000.0)
+    if fetched_at is not None and isinstance(close_time, int):
+        ref = fetched_at if fetched_at.tzinfo else fetched_at.replace(tzinfo=timezone.utc)
+        telemetry["entry_delay_minutes"] = (ref.astimezone(timezone.utc).timestamp() * 1000.0 - close_time) / 60_000.0
+    orderbook = technical.get("orderbook")
+    if isinstance(orderbook, dict) and not orderbook.get("error"):
+        for src_key, dst_key in (
+            ("spread_bps", "spread_bps_at_open"),
+            ("best_bid", "best_bid_at_open"),
+            ("best_ask", "best_ask_at_open"),
+        ):
+            val = orderbook.get(src_key)
+            if isinstance(val, (int, float)) and math.isfinite(float(val)):
+                telemetry[dst_key] = float(val)
+    return telemetry
 
 
 def _persisted_signal_entry_metadata(record: dict[str, Any]) -> dict[str, Any]:
@@ -1460,6 +1802,15 @@ def _collect_notifications(
     for result in results if contract_alerts_allowed else []:
         row = by_symbol.get(result.symbol)
         if row is None or not _has_required_confirmation(result, row):
+            continue
+        stop_ok, risk_pct, fee_r = _stop_distance_ok(result, settings)
+        if not stop_ok:
+            log.info(
+                "Suppressing %s %s: stop distance %.4f%% / assumed fee drag %sR violates guardrail",
+                result.symbol, result.scenario,
+                risk_pct if risk_pct is not None else 0.0,
+                f"{fee_r:.2f}" if fee_r is not None else "n/a",
+            )
             continue
         identity = _notification_identity(result)
         if identity is None:
@@ -1637,7 +1988,8 @@ def _collect_notifications(
                 direction=new_direction, invalidation_level=new_level, pair=pair,
                 scenario_code=_scenario_code(new_result.scenario), contract_type=contract_type,
                 delivery_status=delivery_status,
-                **_signal_entry_metadata(new_result, settings),
+                **_signal_entry_metadata(new_result, settings, fetched_at=fetched_at),
+                signal_telemetry=_signal_open_telemetry(new_result, settings, fetched_at=fetched_at),
             )
         elif not delivery.get("permanent_failure"):
             # Do not send a separate cancellation for the same old setup in this
@@ -1862,10 +2214,6 @@ def _collect_notifications(
                 )
                 if has_opposite_active:
                     continue
-                # A reversal message already carried this new scenario for this pair.
-                reversal_group = f"REVERSAL|{symbol}|"
-                if any(g.startswith(reversal_group) and c == recipient_key for g, c in active_groups_by_recipient):
-                    continue
                 normal_by_recipient[recipient_key].append((result, row, identity))
 
     for recipient_key, items in normal_by_recipient.items():
@@ -1897,7 +2245,8 @@ def _collect_notifications(
                     scenario_code=_scenario_code(result.scenario), contract_type=contract_type,
                     delivery_status="SENT" if delivery.get("sent") else "UNKNOWN",
                     error=str(delivery.get("error") or "") or None,
-                    **_signal_entry_metadata(result, settings),
+                    **_signal_entry_metadata(result, settings, fetched_at=fetched_at),
+                    signal_telemetry=_signal_open_telemetry(result, settings, fetched_at=fetched_at),
                 )
             outcomes.append({
                 "type": "confirmed_signal",
@@ -1908,6 +2257,74 @@ def _collect_notifications(
             })
     return outcomes
 
+def _archive_universe_candles_1h(
+    store: Store,
+    binance: BinanceClient,
+    enriched: list[EnrichedRow],
+    candles_1h_by_symbol: dict[str, list[Candle]],
+    technical_by_symbol: dict[str, dict[str, Any]],
+    *,
+    as_of: datetime,
+) -> int:
+    """Persist the latest closed 1H candle per universe symbol for future replay.
+
+    Reuses already-fetched candidate candles and queries non-candidates at most
+    once per UTC hour. Errors on individual symbols never block live signals.
+    """
+    ref = as_of if as_of.tzinfo else as_of.replace(tzinfo=timezone.utc)
+    expected_open_ms = (int(ref.astimezone(timezone.utc).timestamp() * 1000) // 3_600_000 - 1) * 3_600_000
+    written = 0
+    seen_pairs: set[str] = set()
+    for row in enriched:
+        coinalyze_sym = row.symbol.upper()
+        cached_candles = candles_1h_by_symbol.get(coinalyze_sym) or []
+        pair = str((technical_by_symbol.get(coinalyze_sym) or {}).get("binance_symbol") or "").upper()
+        latest_candle: Candle | None = cached_candles[-1] if cached_candles else None
+        if latest_candle is None:
+            try:
+                pair = pair or str(binance.resolve_symbol(coinalyze_sym) or "").upper()
+                if not pair or pair in seen_pairs:
+                    continue
+                if store.has_universe_candle_1h(pair, expected_open_ms):
+                    seen_pairs.add(pair)
+                    continue
+                fetched = binance.fetch_candles(pair, "1h", limit=25)
+                if fetched:
+                    latest_candle = fetched[-1]
+            except BinanceScanAbortError as exc:
+                if exc.retry_after_seconds is not None and exc.retry_after_seconds > 0:
+                    try:
+                        store.record_binance_cooldown(exc.retry_after_seconds)
+                    except Exception:
+                        log.exception("Could not persist Binance cooldown during universe candle archive")
+                log.warning("Universe 1H candle archive stopped after Binance guard: %s", exc)
+                break
+            except Exception:
+                continue
+        if not pair or latest_candle is None or pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
+        record = {
+            "symbol": pair,
+            "coinalyze_symbol": coinalyze_sym,
+            "open_time_ms": latest_candle.open_time_ms,
+            "close_time_ms": latest_candle.close_time_ms,
+            "open": latest_candle.open,
+            "high": latest_candle.high,
+            "low": latest_candle.low,
+            "close": latest_candle.close,
+            "volume": latest_candle.volume,
+            "quote_volume": latest_candle.quote_volume,
+            "taker_buy_quote_volume": latest_candle.taker_buy_quote_volume,
+            "quality_clean": not row.quality_flags,
+        }
+        try:
+            written += int(store.record_universe_candle_1h(record))
+        except Exception:
+            log.debug("Failed to persist universe 1H candle for %s", pair)
+    return written
+
+
 def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[str, Any]:
     use_dry_run = settings.dry_run if dry_run is None else dry_run
     store = Store(settings.data_dir, create_files=not use_dry_run)
@@ -1917,6 +2334,9 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
             snapshot_retention_days=30, run_retention_days=90, notification_retention_days=180,
             candidate_observation_retention_days=int(
                 getattr(settings, "p1", {}).get("scanner", {}).get("candidate_observation_retention_days", 30)
+            ),
+            universe_candles_retention_days=int(
+                getattr(settings, "p1", {}).get("scanner", {}).get("universe_candles_retention_days", 90)
             ),
         )
         if any(pruned.values()):
@@ -2292,8 +2712,19 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
 
         # Active-signal progress is sampled once per newly closed 1H candle.
         # OHLC paths are hourly and do not claim intrabar event ordering.
+        scanner_cfg = settings.p1.get("scanner", {})
         if not use_dry_run and active_states_before_scan:
-            _record_signal_progress(store, active_states_before_scan, candles_1h_by_symbol)
+            _record_signal_progress(
+                store, active_states_before_scan, candles_1h_by_symbol,
+                binance_client=binance,
+                resolve_ambiguous_with_5m=bool(scanner_cfg.get("resolve_ambiguous_with_5m", True)),
+            )
+
+        if not use_dry_run and bool(scanner_cfg.get("record_universe_candles_1h", True)):
+            _archive_universe_candles_1h(
+                store, binance, enriched, candles_1h_by_symbol, technical_by_symbol,
+                as_of=scrape.fetched_at,
+            )
 
         allowed, guard_reason = _can_send_alerts(scrape, settings)
         # A fresh closed Binance 1H candle can confirm a new trigger even when

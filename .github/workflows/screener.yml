@@ -302,6 +302,10 @@ jobs:
             fi
           done
           copy_candidate_observations_daily "data/candidate_observations" "$state_backup/candidate_observations"
+          mkdir -p "$state_backup/universe_candles_1h"
+          if [[ -d "data/universe_candles_1h" ]]; then
+            cp -a "data/universe_candles_1h/." "$state_backup/universe_candles_1h/"
+          fi
           if [[ -f data/poll_state.json ]]; then
             cp data/poll_state.json "$state_backup/"
           fi
@@ -337,6 +341,7 @@ jobs:
               run_retention_days=90,
               notification_retention_days=180,
               candidate_observation_retention_days=30,
+              universe_candles_retention_days=90,
           )
           PY
 
@@ -358,6 +363,9 @@ jobs:
                 [[ -f "$journal" ]] || continue
                 git add "$journal"
               done
+            fi
+            if [[ -d data/universe_candles_1h ]]; then
+              git add "data/universe_candles_1h/"
             fi
             if git diff --cached --quiet; then
               echo "Scanner state is already present on ${GITHUB_REF}; nothing to commit"
@@ -386,6 +394,11 @@ jobs:
               done
               rm -rf "$state_backup/candidate_observations"
               copy_candidate_observations_daily "data/candidate_observations" "$state_backup/candidate_observations"
+              rm -rf "$state_backup/universe_candles_1h"
+              mkdir -p "$state_backup/universe_candles_1h"
+              if [[ -d "data/universe_candles_1h" ]]; then
+                cp -a "data/universe_candles_1h/." "$state_backup/universe_candles_1h/"
+              fi
               if [[ -f data/poll_state.json ]]; then
                 cp data/poll_state.json "$state_backup/"
               else

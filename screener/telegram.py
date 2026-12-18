@@ -172,6 +172,16 @@ def _signal_warnings(result: ScenarioResult, row: EnrichedRow, technical: dict[s
             warnings.append("Цена растёт при падающем OI 24H: движение может быть закрытием SHORT")
     if m.btc_corr7d is not None and m.btc_corr7d > 0.7 and _base_symbol(result.symbol) != "BTC":
         warnings.append(f"BTC Corr. 7D {_number(m.btc_corr7d, 2, signed=True)} — высокая связь с BTC")
+    last_1h = technical.get("last_closed_1h") or {}
+    last_close = last_1h.get("close")
+    inv_level = scenario_invalidation(direction, result.scenario, technical).get("level")
+    if (
+        isinstance(last_close, (int, float)) and math.isfinite(float(last_close)) and float(last_close) > 0
+        and isinstance(inv_level, (int, float)) and math.isfinite(float(inv_level)) and float(inv_level) > 0
+    ):
+        stop_pct = abs(float(last_close) - float(inv_level)) / float(last_close) * 100.0
+        if stop_pct < 0.75:
+            warnings.append(f"Узкий стоп: {_percent(stop_pct, 2, signed=False)} — повышенная доля комиссий в R")
     return list(dict.fromkeys(warnings))
 
 

@@ -124,3 +124,10 @@ def test_workflow_passes_side_specific_shadow_fee_assumptions_from_repository_va
     assert "SHADOW_ENTRY_EXECUTION_TYPE: ${{ vars.SHADOW_ENTRY_EXECUTION_TYPE || 'TAKER' }}" in workflow
     assert "SHADOW_EXIT_EXECUTION_TYPE: ${{ vars.SHADOW_EXIT_EXECUTION_TYPE || 'TAKER' }}" in workflow
     assert "SHADOW_NOTIONAL_USD: ${{ vars.SHADOW_NOTIONAL_USD || '1000' }}" in workflow
+
+
+def test_workflow_persists_and_prunes_universe_candles_1h_archive():
+    workflow = (Path(__file__).resolve().parent / ".github/workflows/screener.yml").read_text()
+    assert 'data/universe_candles_1h' in workflow
+    assert 'universe_candles_retention_days=90' in workflow
+    assert 'git add "data/universe_candles_1h/"' in workflow

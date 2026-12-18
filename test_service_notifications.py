@@ -2100,3 +2100,303 @@ def test_technical_for_symbol_passes_retest_max_age_to_long_and_short(monkeypatc
     assert [side for side, _ in seen] == ["LONG", "SHORT"]
     assert all(call["retest_lookback"] == 8 for _, call in seen)
     assert all(call["retest_max_age_bars"] == 3 for _, call in seen)
+
+
+def test_close_stop_shadow_models_ignore_wick_sweep_and_fill_at_1h_close(tmp_path):
+    from screener.models import Candle
+    from screener.service import _record_signal_progress
+    from screener.storage import Store
+
+    store = Store(tmp_path / "close-stop")
+    entry_close_ms = 1_790_000_000_000
+    store.record_notification(
+        "SOLUSDT_PERP.A|LONG A|closestop", recipient_key="recipient",
+        contract_type="PERPETUAL", event_group="SOLUSDT_PERP.A|LONG A",
+        fingerprint="cs-fp", event_state="ACTIVE", direction="LONG",
+        invalidation_level=99.0, pair="SOLUSDT", scenario_code="LONG A",
+        delivery_status="SENT", entry_reference=100.0,
+        entry_reference_time_ms=entry_close_ms,
+        entry_reference_1h_open_time_ms=entry_close_ms - 3_600_000,
+        entry_reference_type="BINANCE_FUTURES_LAST_CLOSED_1H_CLOSE",
+        strategy_version="1.1.4",
+        shadow_maker_fee_bps=2.0, shadow_taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        shadow_notional_usd=1_000.0,
+    )
+    active = store.active_notification_states(recipient_keys=["recipient"], contract_type="PERPETUAL")
+    # Bar 1 sweeps below 99.0 wick but closes at 99.5 (still valid on 1H close!).
+    bar1 = Candle(
+        open_time_ms=entry_close_ms + 1, close_time_ms=entry_close_ms + 3_600_000,
+        open=100.1, high=100.4, low=98.8, close=99.5,
+        volume=100.0, quote_volume=10_000.0, trades=10,
+    )
+    # Bar 2 rallies to hit 1.5R TP (101.5).
+    bar2 = Candle(
+        open_time_ms=bar1.open_time_ms + 3_600_000, close_time_ms=bar1.close_time_ms + 3_600_000,
+        open=99.5, high=101.7, low=99.4, close=101.4,
+        volume=100.0, quote_volume=10_000.0, trades=10,
+    )
+    assert _record_signal_progress(store, active, {"SOLUSDT": [bar1, bar2]}) == 2
+
+    sid = store.signal_outcomes()[0]["signal_id"]
+    wick_15 = store.latest_signal_outcome(sid, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version="FIXED_TP_1_5R_STOP_1R_V1")
+    close_15 = store.latest_signal_outcome(sid, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version="FIXED_TP_1_5R_CLOSE_STOP_1R_V1")
+    assert wick_15["exit_status"] == "STOP_HIT"
+    assert wick_15["data_quality"]["stop_trigger_mode"] == "WICK_TOUCH"
+    assert close_15["exit_status"] == "TARGET_HIT"
+    assert close_15["gross_r"] == pytest.approx(1.5)
+    assert close_15["data_quality"]["stop_trigger_mode"] == "CLOSE_BREACH"
+
+    # First SIGNAL_PROGRESS bar captures entry-to-next-open slippage telemetry.
+    first_prog = [
+        item for item in store.signal_outcomes()
+        if item["signal_id"] == sid and item["outcome_event"] == "SIGNAL_PROGRESS"
+    ][0]
+    assert first_prog["next_bar_open"] == pytest.approx(100.1)
+    assert first_prog["entry_to_next_open_slippage_bps"] == pytest.approx(10.0)
+
+
+def test_close_stop_fills_at_close_price_capturing_overshoot_beyond_1r(tmp_path):
+    from screener.models import Candle
+    from screener.service import _record_signal_progress
+    from screener.storage import Store
+
+    store = Store(tmp_path / "close-overshoot")
+    entry_close_ms = 1_790_000_000_000
+    store.record_notification(
+        "AVAXUSDT_PERP.A|LONG A|overshoot", recipient_key="recipient",
+        contract_type="PERPETUAL", event_group="AVAXUSDT_PERP.A|LONG A",
+        fingerprint="os-fp", event_state="ACTIVE", direction="LONG",
+        invalidation_level=99.0, pair="AVAXUSDT", scenario_code="LONG A",
+        delivery_status="SENT", entry_reference=100.0,
+        entry_reference_time_ms=entry_close_ms,
+        entry_reference_1h_open_time_ms=entry_close_ms - 3_600_000,
+        entry_reference_type="BINANCE_FUTURES_LAST_CLOSED_1H_CLOSE",
+        strategy_version="1.1.4",
+        shadow_maker_fee_bps=2.0, shadow_taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        shadow_notional_usd=1_000.0,
+    )
+    active = store.active_notification_states(recipient_keys=["recipient"], contract_type="PERPETUAL")
+    dump = Candle(
+        open_time_ms=entry_close_ms + 1, close_time_ms=entry_close_ms + 3_600_000,
+        open=100.0, high=100.1, low=97.0, close=97.5,
+        volume=100.0, quote_volume=10_000.0, trades=10,
+    )
+    _record_signal_progress(store, active, {"AVAXUSDT": [dump]})
+    sid = store.signal_outcomes()[0]["signal_id"]
+    close_15 = store.latest_signal_outcome(sid, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version="FIXED_TP_1_5R_CLOSE_STOP_1R_V1")
+    assert close_15["exit_status"] == "STOP_HIT"
+    assert close_15["gross_r"] == pytest.approx(-2.5)
+    assert close_15["net_r"] < -2.5
+
+
+def test_partial_v2_reaches_terminal_tp2_and_v1_records_conservative_floor_on_ambiguous_tp_be(tmp_path):
+    from screener.models import Candle
+    from screener.service import _record_signal_progress
+    from screener.storage import Store
+
+    store = Store(tmp_path / "partial-v2")
+    entry_close_ms = 1_790_000_000_000
+    store.record_notification(
+        "ETHUSDT_PERP.A|LONG A|pv2", recipient_key="recipient",
+        contract_type="PERPETUAL", event_group="ETHUSDT_PERP.A|LONG A",
+        fingerprint="pv2-fp", event_state="ACTIVE", direction="LONG",
+        invalidation_level=99.0, pair="ETHUSDT", scenario_code="LONG A",
+        delivery_status="SENT", entry_reference=100.0,
+        entry_reference_time_ms=entry_close_ms,
+        entry_reference_1h_open_time_ms=entry_close_ms - 3_600_000,
+        entry_reference_type="BINANCE_FUTURES_LAST_CLOSED_1H_CLOSE",
+        strategy_version="1.1.4",
+        shadow_maker_fee_bps=2.0, shadow_taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        shadow_notional_usd=1_000.0,
+    )
+    active = store.active_notification_states(recipient_keys=["recipient"], contract_type="PERPETUAL")
+    bar1 = Candle(
+        open_time_ms=entry_close_ms + 1, close_time_ms=entry_close_ms + 3_600_000,
+        open=100.0, high=101.8, low=100.1, close=101.6,
+        volume=100.0, quote_volume=10_000.0, trades=10,
+    )
+    bar2 = Candle(
+        open_time_ms=bar1.open_time_ms + 3_600_000, close_time_ms=bar1.close_time_ms + 3_600_000,
+        open=101.6, high=103.2, low=101.2, close=103.0,
+        volume=100.0, quote_volume=10_000.0, trades=10,
+    )
+    _record_signal_progress(store, active, {"ETHUSDT": [bar1, bar2]})
+    sid = store.signal_outcomes()[0]["signal_id"]
+    pv1 = store.latest_signal_outcome(sid, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version="PARTIAL_50_TP_1_5R_BE_V1")
+    pv2 = store.latest_signal_outcome(sid, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version="PARTIAL_50_TP_1_5R_BE_TP_3R_V2")
+    assert pv1["exit_status"] == "PARTIAL_TP1_5R_BE_ACTIVE"
+    assert pv1["conservative_floor_net_r"] == pytest.approx(0.75 - 0.10)
+    assert pv2["exit_status"] == "TARGET_2_HIT"
+    assert pv2["terminal"] is True
+    assert pv2["gross_r"] == pytest.approx(2.25)
+
+    # Separate signal with TP1 and BE on same bar (no initial stop touch).
+    store.record_notification(
+        "LINKUSDT_PERP.A|LONG A|tpbe", recipient_key="recipient",
+        contract_type="PERPETUAL", event_group="LINKUSDT_PERP.A|LONG A",
+        fingerprint="tpbe-fp", event_state="ACTIVE", direction="LONG",
+        invalidation_level=99.0, pair="LINKUSDT", scenario_code="LONG A",
+        delivery_status="SENT", entry_reference=100.0,
+        entry_reference_time_ms=entry_close_ms,
+        entry_reference_1h_open_time_ms=entry_close_ms - 3_600_000,
+        entry_reference_type="BINANCE_FUTURES_LAST_CLOSED_1H_CLOSE",
+        strategy_version="1.1.4",
+        shadow_maker_fee_bps=2.0, shadow_taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        shadow_notional_usd=1_000.0,
+    )
+    active2 = [a for a in store.active_notification_states(recipient_keys=["recipient"], contract_type="PERPETUAL") if a["pair"] == "LINKUSDT"]
+    tp_be_bar = Candle(
+        open_time_ms=entry_close_ms + 1, close_time_ms=entry_close_ms + 3_600_000,
+        open=100.0, high=101.6, low=99.9, close=100.2,
+        volume=100.0, quote_volume=10_000.0, trades=10,
+    )
+    _record_signal_progress(store, active2, {"LINKUSDT": [tp_be_bar]})
+    sid2 = next(o["signal_id"] for o in store.signal_outcomes() if o.get("symbol") == "LINKUSDT")
+    amb = store.latest_signal_outcome(sid2, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version="PARTIAL_50_TP_1_5R_BE_V1")
+    assert amb["exit_status"] == "AMBIGUOUS_TP_AND_BE_SAME_1H_BAR"
+    assert amb["net_r"] is None
+    assert amb["conservative_floor_net_r"] == pytest.approx(0.75 - 0.10)
+
+
+def test_stop_distance_guard_blocks_micro_stop_and_allows_normal_stop():
+    from types import SimpleNamespace
+    from screener.service import _stop_distance_ok
+
+    settings = SimpleNamespace(
+        maker_fee_bps=2.0, taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        p1={"structure": {"min_stop_distance_pct": 0.50, "max_round_trip_fee_r": 0.0}},
+    )
+    micro = ScenarioResult(
+        symbol="XAUT", name="XAUT", scenario="LONG A — Trend Continuation",
+        direction="LONG", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={"last_closed_1h": {"close": 100.0}, "trend_retest_long": {"level": 99.94}},
+    )
+    normal = ScenarioResult(
+        symbol="BTC", name="BTC", scenario="LONG A — Trend Continuation",
+        direction="LONG", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={"last_closed_1h": {"close": 100.0}, "trend_retest_long": {"level": 98.80}},
+    )
+    ok_micro, rp_micro, fee_micro = _stop_distance_ok(micro, settings)
+    ok_norm, rp_norm, fee_norm = _stop_distance_ok(normal, settings)
+    assert ok_micro is False and rp_micro == pytest.approx(0.06) and fee_micro > 1.5
+    assert ok_norm is True and rp_norm == pytest.approx(1.2) and fee_norm < 0.10
+
+
+def test_5m_intrabar_disambiguation_caches_and_preserves_conservative_1h_status(tmp_path):
+    from screener.models import Candle
+    from screener.service import _record_signal_progress
+    from screener.storage import Store
+
+    store = Store(tmp_path / "probe-5m")
+    entry_close_ms = 1_790_000_000_000
+    store.record_notification(
+        "NEARUSDT_PERP.A|SHORT A|5mprobe", recipient_key="recipient",
+        contract_type="PERPETUAL", event_group="NEARUSDT_PERP.A|SHORT A",
+        fingerprint="5m-fp", event_state="ACTIVE", direction="SHORT",
+        invalidation_level=101.0, pair="NEARUSDT", scenario_code="SHORT A",
+        delivery_status="SENT", entry_reference=100.0,
+        entry_reference_time_ms=entry_close_ms,
+        entry_reference_1h_open_time_ms=entry_close_ms - 3_600_000,
+        entry_reference_type="BINANCE_FUTURES_LAST_CLOSED_1H_CLOSE",
+        strategy_version="1.1.4",
+        shadow_maker_fee_bps=2.0, shadow_taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        shadow_notional_usd=1_000.0,
+    )
+    active = store.active_notification_states(recipient_keys=["recipient"], contract_type="PERPETUAL")
+    bar_1h = Candle(
+        open_time_ms=entry_close_ms + 1, close_time_ms=entry_close_ms + 3_600_000,
+        open=100.0, high=101.5, low=97.8, close=100.2,
+        volume=100.0, quote_volume=10_000.0, trades=10,
+    )
+    calls = []
+
+    class FakeBinance:
+        def fetch_candles(self, symbol, interval, limit=24, *, start_time_ms=None, end_time_ms=None):
+            calls.append((symbol, interval, start_time_ms, end_time_ms))
+            # First 5m hits TP (98.5 / 98.0), second 5m hits SL (101.5).
+            return [
+                Candle(entry_close_ms + 1, entry_close_ms + 300_000, 100.0, 100.1, 97.8, 98.2, 10, 1000, 1),
+                Candle(entry_close_ms + 300_001, entry_close_ms + 600_000, 98.2, 101.5, 98.1, 100.2, 10, 1000, 1),
+            ]
+
+    _record_signal_progress(
+        store, active, {"NEARUSDT": [bar_1h]},
+        binance_client=FakeBinance(), resolve_ambiguous_with_5m=True,
+    )
+    sid = store.signal_outcomes()[0]["signal_id"]
+    r15 = store.latest_signal_outcome(sid, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version="FIXED_TP_1_5R_STOP_1R_V1")
+    pv1 = store.latest_signal_outcome(sid, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version="PARTIAL_50_TP_1_5R_BE_V1")
+    assert r15["exit_status"] == "AMBIGUOUS_SAME_1H_BAR"
+    assert r15["intrabar_5m_resolution"] == "TARGET_FIRST"
+    assert r15["intrabar_5m_bar_count"] == 2
+    assert pv1["intrabar_5m_resolution"] == "TARGET_FIRST"
+    # Shared (target=98.5, stop=101.0) across FIXED_1.5R, PARTIAL_V1, PARTIAL_V2 -> cached to 1 call (+ 1 for 2R = 2 calls total).
+    assert len(calls) == 2
+
+
+def test_archive_universe_candles_1h_reuses_cached_and_deduplicates_non_candidates(tmp_path):
+    from datetime import datetime, timezone
+    from screener.models import Candle
+    from screener.service import _archive_universe_candles_1h
+    from screener.storage import Store
+
+    store = Store(tmp_path / "uni-candles")
+    as_of = datetime(2026, 12, 18, 12, 5, 0, tzinfo=timezone.utc)
+    open_ms = int(datetime(2026, 12, 18, 11, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    close_ms = open_ms + 3_600_000 - 1
+    c_btc = Candle(open_ms, close_ms, 47000, 47200, 46900, 47100, 100, 4_700_000, 50, 50, 2_350_000)
+    c_eth = Candle(open_ms, close_ms, 2500, 2520, 2490, 2510, 200, 500_000, 50, 100, 250_000)
+    enriched, _ = analyze_universe([
+        MarketRow(symbol="BTC", name="BTC", oi_usd=1e9, volume24_usd=1e9, market_cap_usd=1e11),
+        MarketRow(symbol="ETH", name="ETH", oi_usd=1e7, volume24_usd=1e7, market_cap_usd=1e10),
+    ], {"thresholds": {}})
+    fetches = []
+
+    class FakeBinance:
+        def resolve_symbol(self, sym):
+            return sym + "USDT"
+
+        def fetch_candles(self, sym, interval, limit=25):
+            fetches.append((sym, interval, limit))
+            return [c_eth]
+
+    first = _archive_universe_candles_1h(
+        store, FakeBinance(), enriched,
+        {"BTC": [c_btc]}, {"BTC": {"binance_symbol": "BTCUSDT"}},
+        as_of=as_of,
+    )
+    second = _archive_universe_candles_1h(
+        store, FakeBinance(), enriched,
+        {"BTC": [c_btc]}, {"BTC": {"binance_symbol": "BTCUSDT"}},
+        as_of=as_of,
+    )
+    assert first == 2
+    assert second == 0
+    assert fetches == [("ETHUSDT", "1h", 25)]
+    stored = store.universe_candles_1h()
+    assert [(r["symbol"], r["quality_clean"]) for r in stored] == [
+        ("BTCUSDT", True), ("ETHUSDT", False),
+    ]
+
+
+def test_signal_warnings_flags_tight_stop_fee_drag():
+    from screener.telegram import _signal_warnings
+
+    market = MarketRow(symbol="XAUTUSDT_PERP", name="XAUT", price=100.0)
+    enriched, _ = analyze_universe([market], {"thresholds": {}})
+    result = ScenarioResult(
+        symbol=market.symbol, name=market.name, scenario="LONG A — Trend Continuation",
+        direction="LONG", checks=[Check("P1", True, "pass", "rule")],
+        quality_flags=[], status="CONFIRMED_SIGNAL",
+    )
+    warnings = _signal_warnings(
+        result, enriched[0],
+        {"last_closed_1h": {"close": 100.0}, "trend_retest_long": {"level": 99.6}},
+    )
+    assert any("Узкий стоп" in w for w in warnings)
